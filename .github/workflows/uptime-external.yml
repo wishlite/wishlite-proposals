@@ -53,10 +53,10 @@ jobs:
             if (P && open.length === 0) {
               await github.rest.issues.create({ owner, repo, labels: [label],
                 title: `🚨 東京服務異常：${P.slice(0, 80)}`,
-                body: `${now}（台北）外部探測失敗（已重試一次）：\n\n${P}\n\n恢復時本 issue 會自動留言並關閉。處理：先看東京主機與 n8n；付款相關先查藍新再處理權益與寄信。` });
+                body: `@wishlite ${now}（台北）外部探測失敗（已重試一次）：\n\n${P}\n\n恢復時本 issue 會自動留言並關閉。處理：先看東京主機與 n8n；付款相關先查藍新再處理權益與寄信。` });
             } else if (!P && open.length) {
               for (const i of open) {
-                await github.rest.issues.createComment({ owner, repo, issue_number: i.number, body: `✅ ${now}（台北）外部探測恢復正常。` });
+                await github.rest.issues.createComment({ owner, repo, issue_number: i.number, body: `@wishlite ✅ ${now}（台北）外部探測恢復正常。` });
                 await github.rest.issues.update({ owner, repo, issue_number: i.number, state: 'closed' });
               }
             }
