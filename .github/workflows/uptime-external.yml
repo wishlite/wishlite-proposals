@@ -1,30 +1,33 @@
 name: 外部故障通知（東京正式服務）
-# 獨立於東京主機與 n8n：GitHub 每 5 分鐘從外部探測公開網址。
-# 異常 → 開 issue（GitHub 寄通知到帳號信箱）；恢復 → 留言並關閉 issue。只探測公開、無敏感資訊的網址。
+# 獨立於東京主機與 n8n：GitHub 從外部探測公開網址，每 5 分鐘一次。
+# GitHub 內建排程常延遲或略過，所以改成「自我接力」：每輪連續探測約 5 小時 50 分，結束前自動觸發下一輪；內建排程保留作為斷鏈時的備援。
+# 異常 → 開 issue（@wishlite，GitHub 寄信）；恢復 → 留言並關閉 issue。只探測公開、無敏感資訊的網址。
 on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       simulate_failure:
-        description: "測試告警：改探測一個不存在的學院頁（不影響正式服務）"
+        description: "測試告警：只探測一次不存在的學院頁（不影響正式服務），恢復由接力中的自動探測負責"
         type: boolean
         default: false
 permissions:
   issues: write
   contents: read
+  actions: write
 concurrency:
-  group: uptime
+  group: uptime-${{ inputs.simulate_failure == true && 'sim' || 'loop' }}
   cancel-in-progress: false
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SIM: ${{ inputs.simulate_failure }}
     steps:
-      - name: 探測
-        id: p
-        env:
-          SIM: ${{ inputs.simulate_failure }}
+      - name: 探測（自我接力）
         run: |
           A=https://academy.wishlite.com.tw/login
           [ "$SIM" = "true" ] && A=https://academy.wishlite.com.tw/__ops_probe_simulated_failure
@@ -36,27 +39,33 @@ jobs:
             [ "$a" = 200 ] || P="$P 學院網站（/login 回 $a）；"
             if [ "$nc" != 204 ] || ! printf '%s' "$n" | grep -qi '^access-control-allow-origin'; then P="$P n8n 表單入口（預檢回 ${nc:-無回應}）；"; fi
           }
-          check; if [ -n "$P" ]; then sleep 45; check; fi
-          [ "$SIM" = "true" ] && P="【測試告警，非真實故障】$P"
-          echo "problems=$P" >> "$GITHUB_OUTPUT"
-          echo "結果：${P:-正常}"
-      - name: 開／關告警 issue
-        uses: actions/github-script@v7
-        env:
-          P: ${{ steps.p.outputs.problems }}
-        with:
-          script: |
-            const label = 'ops-down', P = process.env.P.trim();
-            const { owner, repo } = context.repo;
-            const open = (await github.rest.issues.listForRepo({ owner, repo, state: 'open', labels: label })).data;
-            const now = new Date().toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' });
-            if (P && open.length === 0) {
-              await github.rest.issues.create({ owner, repo, labels: [label],
-                title: `🚨 東京服務異常：${P.slice(0, 80)}`,
-                body: `@wishlite ${now}（台北）外部探測失敗（已重試一次）：\n\n${P}\n\n恢復時本 issue 會自動留言並關閉。處理：先看東京主機與 n8n；付款相關先查藍新再處理權益與寄信。` });
-            } else if (!P && open.length) {
-              for (const i of open) {
-                await github.rest.issues.createComment({ owner, repo, issue_number: i.number, body: `@wishlite ✅ ${now}（台北）外部探測恢復正常。` });
-                await github.rest.issues.update({ owner, repo, issue_number: i.number, state: 'closed' });
-              }
-            }
+          handle() {
+            now=$(TZ=Asia/Taipei date '+%Y/%m/%d %H:%M:%S')
+            open=$(gh issue list --label ops-down --state open --json number --jq '.[].number')
+            if [ -n "$P" ] && [ -z "$open" ]; then
+              gh issue create --label ops-down --title "🚨 東京服務異常：$(printf '%s' "$P" | cut -c1-120)" --body "@wishlite ${now}（台北）外部探測失敗（已重試一次）：
+
+          $P
+
+          恢復時本 issue 會自動留言並關閉。處理：先看東京主機與 n8n；付款相關先查藍新再處理權益與寄信。"
+            elif [ -z "$P" ] && [ -n "$open" ]; then
+              for i in $open; do
+                gh issue comment "$i" --body "@wishlite ✅ ${now}（台北）外部探測恢復正常（自動探測）。"
+                gh issue close "$i"
+              done
+            fi
+          }
+          once() {
+            check; if [ -n "$P" ]; then sleep 45; check; fi
+            [ "$SIM" = "true" ] && P="【測試告警，非真實故障】$P"
+            echo "$(TZ=Asia/Taipei date '+%F %T') ${P:-正常}"
+            handle || echo "issue 操作失敗，下一次再試"
+          }
+          if [ "$SIM" = "true" ]; then once; exit 0; fi
+          end=$(( $(date +%s) + 350*60 ))
+          while :; do
+            once
+            [ $(( $(date +%s) + 300 )) -ge "$end" ] && break
+            sleep 300
+          done
+          gh workflow run uptime-external.yml --ref main -f simulate_failure=false && echo "已接力下一輪"
