@@ -11,6 +11,10 @@ on:
         description: "測試告警：只探測一次不存在的學院頁（不影響正式服務），恢復由接力中的自動探測負責"
         type: boolean
         default: false
+      max_minutes:
+        description: "本輪連續探測分鐘數（預設 350；驗證接力時可設 1）"
+        type: number
+        default: 350
 permissions:
   issues: write
   contents: read
@@ -26,6 +30,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       SIM: ${{ inputs.simulate_failure }}
+      MAXM: ${{ inputs.max_minutes || 350 }}
     steps:
       - name: 探測（自我接力）
         run: |
@@ -62,7 +67,7 @@ jobs:
             handle || echo "issue 操作失敗，下一次再試"
           }
           if [ "$SIM" = "true" ]; then once; exit 0; fi
-          end=$(( $(date +%s) + 350*60 ))
+          end=$(( $(date +%s) + MAXM*60 )); echo "本輪 ${MAXM} 分鐘"
           while :; do
             once
             [ $(( $(date +%s) + 300 )) -ge "$end" ] && break
