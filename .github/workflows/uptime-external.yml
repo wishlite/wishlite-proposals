@@ -1,0 +1,62 @@
+name: 外部故障通知（東京正式服務）
+# 獨立於東京主機與 n8n：GitHub 每 5 分鐘從外部探測公開網址。
+# 異常 → 開 issue（GitHub 寄通知到帳號信箱）；恢復 → 留言並關閉 issue。只探測公開、無敏感資訊的網址。
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      simulate_failure:
+        description: "測試告警：改探測一個不存在的學院頁（不影響正式服務）"
+        type: boolean
+        default: false
+permissions:
+  issues: write
+  contents: read
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 探測
+        id: p
+        env:
+          SIM: ${{ inputs.simulate_failure }}
+        run: |
+          A=https://academy.wishlite.com.tw/login
+          [ "$SIM" = "true" ] && A=https://academy.wishlite.com.tw/__ops_probe_simulated_failure
+          check() {
+            a=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$A")
+            n=$(curl -s -D - -o /dev/null -m 20 -X OPTIONS -H 'Origin: https://wishlite.github.io' -H 'Access-Control-Request-Method: POST' https://n8n.wishlite.com.tw/webhook/email-capture-inspiration-pack)
+            nc=$(printf '%s' "$n" | head -1 | awk '{print $2}')
+            P=""
+            [ "$a" = 200 ] || P="$P 學院網站（/login 回 $a）；"
+            if [ "$nc" != 204 ] || ! printf '%s' "$n" | grep -qi '^access-control-allow-origin'; then P="$P n8n 表單入口（預檢回 ${nc:-無回應}）；"; fi
+          }
+          check; if [ -n "$P" ]; then sleep 45; check; fi
+          [ "$SIM" = "true" ] && P="【測試告警，非真實故障】$P"
+          echo "problems=$P" >> "$GITHUB_OUTPUT"
+          echo "結果：${P:-正常}"
+      - name: 開／關告警 issue
+        uses: actions/github-script@v7
+        env:
+          P: ${{ steps.p.outputs.problems }}
+        with:
+          script: |
+            const label = 'ops-down', P = process.env.P.trim();
+            const { owner, repo } = context.repo;
+            const open = (await github.rest.issues.listForRepo({ owner, repo, state: 'open', labels: label })).data;
+            const now = new Date().toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' });
+            if (P && open.length === 0) {
+              await github.rest.issues.create({ owner, repo, labels: [label],
+                title: `🚨 東京服務異常：${P.slice(0, 80)}`,
+                body: `${now}（台北）外部探測失敗（已重試一次）：\n\n${P}\n\n恢復時本 issue 會自動留言並關閉。處理：先看東京主機與 n8n；付款相關先查藍新再處理權益與寄信。` });
+            } else if (!P && open.length) {
+              for (const i of open) {
+                await github.rest.issues.createComment({ owner, repo, issue_number: i.number, body: `✅ ${now}（台北）外部探測恢復正常。` });
+                await github.rest.issues.update({ owner, repo, issue_number: i.number, state: 'closed' });
+              }
+            }
